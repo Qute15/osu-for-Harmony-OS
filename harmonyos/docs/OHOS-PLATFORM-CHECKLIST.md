@@ -917,7 +917,7 @@ List<VertexElementDescription>:        110 -> 134
 
 **重签产物**：新 `libmain.so`（323,831,000 bytes）替换进
 `sign-local/final2-unsigned.hap`，用 `final-sign-tool.jar` + 原调试证书
-（`signingTime` 固定在证书有效期内）重签得
+（`.p12` 密码 `5CneBl7zddE`，`signingTime` 固定在证书有效期内）重签得
 `final2-signed.hap`（367,404,425 bytes）。官方 `verify-app` PASS：
 `Digest verify result: true` / `verify-app success`。
 
@@ -999,3 +999,195 @@ Error code: 12800009
 * 反复 toggle Guest ×6：进程始终存活，代理日志 `attach skipped (already attached)`
   证明幂等保护生效；
 * M2 门禁复跑 PASS，`bad_runtime_lines: []`，无回归。
+
+### 11.10 无法获取谱面 = HAP 没有网络权限（2026-11-23 定位并修复）
+
+**现场**：主菜单点 osu!direct 下载谱面，弹出 `Beatmap download failed!`。runtime.log：
+
+```
+[error]: Beatmap download failed!
+[error]: System.Net.Http.HttpRequestException: Permission denied (assets.ppy.sh:443)
+[error]: ---> System.Net.Sockets.SocketException (13): Permission denied
+        at System.Net.Sockets.Socket..ctor(...)
+```
+
+network.log 里 126 次 `assets.ppy.sh` + 1 次 `osu.ppy.sh` 请求**全部**同一个错误，
+零成功。`SocketException (13)` 是 EACCES —— 不是 DNS、不是 TLS、不是代理。
+
+**根因**：`entry/src/main/module.json5` 里**没有任何 `requestPermissions`**。
+OpenHarmony 上 `socket()` 属于受 `ohos.permission.INTERNET` 管控的能力，
+没声明就在 syscall 层直接被拒（native 侧 AOT 代码拿到的就是 errno 13）。
+按 `ohos.permission.INTERNET` 是 normal 级、安装即授予，不需要运行时弹窗。
+
+**修复**：
+
+```json5
+"requestPermissions": [
+  { "name": "ohos.permission.INTERNET" },
+  { "name": "ohos.permission.GET_NETWORK_INFO" }
+],
+```
+
+不用重编 `libmain.so`，只重打 HAP + 重签。
+
+**验证**：换包后同一路径不再报 `Permission denied`；network.log 变成正常请求
+（`Performing request GetSeasonalBackgroundsRequest`，`GetUpdatesRequest` 仅因未登录失败）。
+
+**教训**：这条在模拟器上特别隐蔽——没权限时不会提示「无网络」，而是每个请求
+静默失败，表现成「游戏功能坏了」。以后任何「在线功能全挂」先看
+`socket()` 的 errno，再看 module.json5。
+
+**随后暴露的新问题（未解决）**：网络通了之后，`LocalCachedBeatmapMetadataSource`
+去拉 `online.db.bz2`（32MB → 解压 91MB sqlite），进程在启动约 114 秒时于
+`.NET TP Worker` 线程 SIGABRT：
+
+```
+Reason:Signal:SIGABRT(SI_TKILL) ... LastFatalMessage:Calling SDL_main!
+#00 raise / #01 abort / #02..#05 libmain(pthread_once 静态初始化路径)
+#06..#54 libmain（同一组帧重复出现，像 async 续体链）
+```
+
+`AppDomain.UnhandledException` 处理器**没有**被触发（NativeEntry 里已注册），
+说明不是受管未捕获异常，而是 native abort。崩溃点与「`attempting refetch...`
+之后」严格对应，且两次运行都是 114s，可复现。
+排查手段受限：hvigor 打包会把 `libmain.so` 完整 strip（连 `.symtab` 都没了），
+而 `aot-tools/libmain-x86_64/` 里 1GB 那份是**另一次链接**（text 段 vaddr 不同），
+所以没法直接 addr2line。
+
+排查中模拟器 VM 自己挂了（`Emulator.exe` 还在、qemu 没了），需要重启模拟器才能继续。
+
+### 11.11 .osz 谱面导入跑通 + 之前那个 SIGABRT 的真凶（2026-11-24）
+
+**导入链路**（用户给的 `352570 beatMARIO - Night of Knights.osz`，与 HAP 里
+`rawfile/sample_beats.osz` sha256 一致）：
+
+1. ArkTS `EntryAbility.stageBeatmapArchives()` 在 `onCreate` 里建立
+   `<filesDir>/osu/import/`，写 `import-dir.txt` 清单；把内置样本复制进去。
+   - `fs.mkdirSync(dir, true)` 在目录**已存在**时会抛 `File exists`，
+     必须先 `fs.accessSync()` 判断，否则第二次启动直接跳过整个导入。
+2. AOT 侧 `OsuGameOHOS.LoadComplete()` 后用 `Scheduler.AddOnce` 扫该目录，
+   `BeatmapManager.Import(new[]{path})` 走 upstream 正常流程；成功后写
+   `<file>.osz.done`（upstream importer 会删掉源 .osz，所以不能用 File.Move）。
+3. 结果日志：`⚠️ Imported 1 of 1 beatmaps` /
+   `⚠️ Imported beatMARIO - Night of Knights (alacat)! Click to view.`；
+   realm 里 17 处 `Night of Knights`、9 处 `BG.jpg`。
+
+**11.10 里那个 114s SIGABRT 已定位**：不是 online.db，也不是 AOT 泛型，而是
+**OpenSSL 初始化失败**。用 `llvm-addr2line` 对未 strip 的同次构建符号化：
+
+```
+#02 InitializeOpenSSLShim                 opensslshim.c
+#03 EnsureOpenSslInitializedCore          openssl.c:1537
+#05 CryptoNative_EnsureOpenSslInitialized openssl.c:1578
+#06 System_Net_Security_Interop_CryptoInitializer..cctor
+#13 Interop.OpenSsl__AllocateSslHandle
+#14 SslStreamPal__HandshakeInternal
+#19 ConnectHelper__EstablishSslConnectionAsync
+#34 osu.Framework.IO.Network.WebRequest__onConnect
+```
+
+设备上没有 `/system/lib*/libssl*`、`libcrypto*`，HAP 里也没有；SslStream 的
+静态构造一初始化就 `abort()`。`AppDomain.UnhandledException` 当然抓不到。
+
+**修复（规避）**：`NativeEntry` 打开 `Osu.HarmonyOS.DisableTlsRequests`；
+`fw/osu.Framework/IO/Network/WebRequest.cs` 的 ConnectCallback 在 443 端口
+直接抛 `WebException`，被 WebRequest 既有错误处理接住。离线导入、本地游玩
+不再被 HTTPS 拖死。`SkipOnlineBeatmapMetadataCache` 同理（11.10 的绕开保留）。
+
+**残留限制**：在线功能（登录 / osu!direct / 排行榜）仍不可用——根因是缺
+OpenSSL，不是网络权限。彻底修复需要随 HAP 分发 OHOS 版
+`libssl.so.3` / `libcrypto.so.3` 并让 .NET 的 dlopen 能找到（rpath=$ORIGIN +
+DT_NEEDED），本机没有 perl/make，尚未交叉编译。
+另外 ArkTS fs 读不到 `/data/local/tmp/osu-import/`，所以任意 .osz 的
+"投递目录"方案在模拟器上无效。现在的做法是把 `rawfile/*.osz` **全部**投递：
+换谱面只需把 .osz 放进 `entry/src/main/resources/rawfile/` 后重打 HAP
+（不需要重编 NativeAOT，约 4 分钟），`.osz.done` 标记避免重复导入。
+
+### 11.12 从文件管理器「用本应用打开」安装谱面/皮肤（2026-11-24）
+
+目标是像桌面版把文件拖进窗口一样：在「文件」App 里点 `.osz`/`.osk`，
+选择本应用，直接导入到游戏库。分三层：
+
+**1. 声明文件类型（否则不会出现在打开方式列表）**
+
+- `entry/src/main/resources/rawfile/arkdata/utd/utd.json5` 新增两个自定义 UTD：
+  `com.example.myapplication.osu-beatmap`（`.osz/.osu/.osb`）与
+  `com.example.myapplication.osu-skin`（`.osk`），`BelongingToTypes` 用
+  预置的 `general.composite-object`，并各带一个 `application/x-osu-*` MIME。
+- `module.json5` 的 `abilities[0].skills` **追加**（不要合并进 home 那条）一条：
+  `actions: ["ohos.want.action.viewData"]`、`entities: ["entity.system.browsable"]`，
+  `uris` 每条都写 `scheme: "file"` + `type`（UTD 和 MIME 各一条）+ 
+  `linkFeature: "FileOpen"`。`linkFeature` 大小写敏感，写错就静默不匹配。
+
+**2. Ability 接住 want.uri（冷启动 + 已运行两条路）**
+
+- `onCreate()` 调 `stageOpenedFile(want)`；SDL3 接管的生命周期里**没有**
+  `onNewWant`（只有 onWindowStageCreate/Destroy、onForeground/Background、
+  onDestroy、onConfigurationUpdate），所以可以安全自定义 `onNewWant()`。
+- `stageOpenedFile()` 从 `want.uri` 解码出文件名，只收
+  `.osz/.osk/.osu/.osb`，用 `fs.openSync(uri, READ_ONLY)` +
+  `fs.copyFileSync(fd, dest)` 复制进 `<filesDir>/osu/import/`；
+  文件名加 `opened-<timestamp>-` 前缀避免同名覆盖。
+  AOT 侧不能直接读外部 URI，落地是唯一可靠的桥。
+
+**3. AOT 侧统一导入（不再只认 .osz）**
+
+- `OsuGameOHOS` 改用上游 `OsuGameBase.Import(params string[] paths)`：
+  `OsuGameBase` 已注册 BeatmapManager / ScoreManager / SkinManager，
+  该方法按扩展名分组自动分发，`.osk` 会走 `SkinManager.Import()`。
+- `LoadComplete()` 除了 `Scheduler.AddOnce`，再加
+  `Scheduler.AddDelayed(importStagedArchives, 3000, true)` 轮询，
+  否则运行中投递的文件不会重新走 LoadComplete。
+- 用 `HashSet<string> inFlightImports` + `lock` 防止一次导入被轮询重复提交；
+  `ContinueWith` 里写 `<path>.done`（无论成功失败），失败不再无限重试。
+  上游 importer 成功后删源文件，`.done` 是独立标记文件。
+- **实测坑**：`.osz`/`.osk` 归档 importer 会删源文件，但**单个 `.osu`/`.osb`
+  不会删**。第一版轮询只看 in-flight，结果 `demo.osu` 每 3 秒被重复提交
+  一次（日志刷屏）。扫描时必须先 `File.Exists(path + ".done")` 跳过。
+  in-flight 只防「同一次导入期间」，`.done` 才防「已完成的旧文件」。
+
+**AOT 注意**：调用统一 `Import()` 会新引入 `GroupBy<string,string>` 等泛型实例，
+必须重编 NativeAOT；仅换 ArkTS/配置不足以让皮肤导入生效。
+
+**验证结果（2026-11-24）**：
+
+- 最终包 `sign-local/openwith-final-signed.hap`，367,451,189 bytes，
+  sha256 `9ff949342bca6a7a149fc8b1f70e2b6329486d1ad4e7bda55446884a8bb53e46`。
+- 全新安装冷启动：M0 aot hello=84 PASS、SDL3 provideArkTSObjects OK、
+  `demo.osu` / `sample_beats.osz` 均 `finished (OK)`，进程持续存活；
+  轮询不再重复提交（`.done` 修复生效）。
+- 临时把一个 162 字节的 `.osk` 放进 rawfile 后重装，日志出现
+  `submitting test-openwith-skin.osk` + `finished (OK)`，证明统一
+  `Import()` 确实把 `.osk` 分发到了 SkinManager（验证后已从 rawfile 移除）。
+- 外部打开：`aa start -A ohos.want.action.viewData -U <uri>` 可触发
+  `Ability onNewWant (open-with)`，证明生命周期与 want.uri 解析链路正确；
+  但 hdc 无法模拟文件管理器的 `FLAG_AUTH_READ_URI_PERMISSION`，
+  端到端「复制外部文件」仍需真机/模拟器的文件 App 场景验证。
+  HAP 内已核对 `module.json` 含 4 条 `FileOpen` URI 声明、
+  `resources/rawfile/arkdata/utd/utd.json5` 已打包。
+
+### 11.13 推送到 arm64 真机（2026-11-29）
+
+**先判断 ABI，再决定能不能推送**：`hdc -t <dev> shell param get const.product.cpu.abilist`
+得到 `arm64-v8a` 的设备（本次 HBN-AL00 / API 26 / UDID 以 `1EC9B113…` 开头）
+装不了 x86_64 的 HAP。此前所有交付包都是模拟器 x86_64，**必须先编 arm64 版本**，
+否则 install 必失败。别急着 install——ABI 是第一道门。
+
+签名不需要重做：`.p7b` 里已含该机 UDID（`bm get -u` 可读），
+且设备上装过 debug 版 `com.example.myapplication`，本地重签链路可直接复用。
+
+arm64 构建链路（`build-lazer-aot.py` / 各原生库脚本均原生支持 `--arch arm64-v8a`）：
+
+1. 先编四个原生依赖库（顺序执行，避免内存峰值）：
+   `build-arm64-deps.py` → bass-shim / sqlite / veldrid-spirv / realm-wrappers，
+   产物落在 `output/osu-ohos/native/<组件>/arm64-v8a/*.so`。
+   必须先行——AOT 链接时把它们挂成 `DT_NEEDED`（`build-aot.py` 的 NATIVE_DEPS）。
+2. `build-lazer-aot.py --arch arm64-v8a` 编出 libmain.so 并拷进
+   `entry/libs/arm64-v8a/`，同时把上一步四个库也拷进去。
+3. hvigor `assembleHap`（官方签名阶段会因证书过期失败，忽略，unsigned 已生成）。
+4. `_patch_hap_arm64.py`：以新 HAP 为基底，把 `entry/libs/arm64-v8a/` 的 so
+   覆盖/补进 HAP（原 `_patch_hap_libs.py` 写死 x86_64，不适用）。
+5. `final-sign-tool.jar sign-app` 本地重签（profile 含目标 UDID）。
+
+**关键约束**：`entry/libs/arm64-v8a/` 里 `libSDL3.so` / `Hello.so` 是工程自带的
+arm64 版本，与 x86_64 那套不同源；不要拿 x86_64 的 so 混进 arm64 目录。

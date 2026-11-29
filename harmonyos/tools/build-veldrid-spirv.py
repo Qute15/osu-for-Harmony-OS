@@ -53,7 +53,7 @@ DEST = ROOT / "osu-ohos/native/veldrid-spirv"
 # arch -> (OHOS_ARCH, hap abi 目录名, ELF e_machine)
 ARCHES = {
     "x86_64": ("x86_64", "x86_64", 62),
-    "arm64-v8a": ("arm64", "arm64-v8a", 183),
+    "arm64-v8a": ("arm64-v8a", "arm64-v8a", 183),
 }
 
 

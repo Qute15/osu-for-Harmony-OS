@@ -1,0 +1,20 @@
+{
+  "UniformDataTypeDeclarations": [
+    {
+      "TypeId": "com.example.myapplication.osu-beatmap",
+      "BelongingToTypes": ["general.composite-object"],
+      "FilenameExtensions": [".osz", ".osu", ".osb"],
+      "MIMETypes": ["application/x-osu-beatmap"],
+      "Description": "osu! beatmap archive or beatmap file",
+      "ReferenceURL": ""
+    },
+    {
+      "TypeId": "com.example.myapplication.osu-skin",
+      "BelongingToTypes": ["general.composite-object"],
+      "FilenameExtensions": [".osk"],
+      "MIMETypes": ["application/x-osu-skin"],
+      "Description": "osu! skin archive",
+      "ReferenceURL": ""
+    }
+  ]
+}

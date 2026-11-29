@@ -60,7 +60,7 @@ DEST = ROOT / "osu-ohos/native/realm-wrappers"
 
 ARCHES = {
     "x86_64": ("x86_64", "x86_64", 62),
-    "arm64-v8a": ("arm64", "arm64-v8a", 183),
+    "arm64-v8a": ("arm64-v8a", "arm64-v8a", 183),
 }
 
 

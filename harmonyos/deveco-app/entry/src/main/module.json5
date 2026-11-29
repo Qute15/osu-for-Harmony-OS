@@ -42,6 +42,39 @@
             "actions": [
               "ohos.want.action.home"
             ]
+          },
+          // 「用本应用打开 .osz / .osk / .osu / .osb」：
+          // type 同时声明自定义 UTD 与 MIME，兼容文件管理器两种推断方式。
+          // linkFeature 大小写敏感，必须是 FileOpen。
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "entities": [
+              "entity.system.browsable"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "type": "com.example.myapplication.osu-beatmap",
+                "linkFeature": "FileOpen"
+              },
+              {
+                "scheme": "file",
+                "type": "application/x-osu-beatmap",
+                "linkFeature": "FileOpen"
+              },
+              {
+                "scheme": "file",
+                "type": "com.example.myapplication.osu-skin",
+                "linkFeature": "FileOpen"
+              },
+              {
+                "scheme": "file",
+                "type": "application/x-osu-skin",
+                "linkFeature": "FileOpen"
+              }
+            ]
           }
         ]
       }
